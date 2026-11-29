@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>INFERNO — Mini SOC</title>
+<link rel="stylesheet" href="/static/styles.css">
+<script src="/static/js/chart.umd.min.js"></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="logo"><svg viewBox="0 0 24 24"><path d="M12 2l8 3v6c0 5-3.5 9-8 11-4.5-2-8-6-8-11V5z"/><path d="M9 12l2 2 4-4"/></svg></span>
+    <div><h1>INFERNO<span class="tag mono">MINI SOC v1.0</span></h1><small>Intelligent Network Forensics &amp; Response Operations</small></div>
+  </div>
+  <div class="right">
+    <span class="badge mono"><span id="wsdot" class="dot"></span><span id="wstxt">Connecting...</span></span>
+    <span>IST <b id="clock" class="mono" style="color:var(--txt)">--:--:--</b></span>
+  </div>
+</header>
+<main>
+  <section class="kpis">
+    <div class="card kpi k-red"><div><p>Open Alerts</p><h3 id="k-open">0</h3></div><span class="ic"><svg viewBox="0 0 24 24"><path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18h.01"/></svg></span></div>
+    <div class="card kpi k-blue"><div><p>Packets Inspected</p><h3 id="k-pkt">0</h3></div><span class="ic"><svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="2"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="19" r="2"/><path d="M12 7v5M12 12l-6 5M12 12l6 5"/></svg></span></div>
+    <div class="card kpi k-green"><div><p>Blocked Intrusions</p><h3 id="k-blk">0</h3></div><span class="ic"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></svg></span></div>
+    <div class="card kpi k-purple"><div><p>Mean Time To Detect</p><h3 id="k-mttd">0s</h3></div><span class="ic"><svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l3 2M9 2h6"/></svg></span></div>
+  </section>
+
+  <section class="charts">
+    <div class="card chart"><h2>Traffic &amp; Alert Timeline (last 60 min)</h2><div class="box" id="box-line"><canvas id="c-line"></canvas></div></div>
+    <div class="card chart"><h2>Severity Breakdown</h2><div class="box" id="box-sev"><canvas id="c-sev"></canvas></div></div>
+  </section>
+
+  <section class="bar" id="filters">
+    <button data-f="all" class="on">All</button><button data-f="Critical">Critical</button><button data-f="High">High</button><button data-f="Medium">Medium</button><button data-f="Low">Low</button><button data-f="Open">Open</button><button data-f="Resolved">Resolved</button>
+    <input id="q" type="search" placeholder="Search alerts (IP, rule, title, ID)...">
+    <a class="btn red" href="/api/export/csv">Export CSV</a>
+  </section>
+
+  <section>
+    <nav class="tabs" id="tabs">
+      <button data-t="alerts" class="on">Security Alerts</button><button data-t="stream">Live SIEM / Packet Stream</button><button data-t="att">Tracked Attackers</button><button data-t="logs">System Audit Logs</button>
+    </nav>
+    <div class="card panel" id="p-alerts"></div>
+    <div class="card panel" id="p-stream" hidden><h2 id="pktinfo">Waiting for packet telemetry...</h2><div id="stream"></div></div>
+    <div class="card panel" id="p-att" hidden></div>
+    <div class="card panel" id="p-logs" hidden></div>
+  </section>
+</main>
+<div class="modal" id="modal" hidden></div>
+<div class="toast" id="toast" hidden></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const SEV = ['Critical', 'High', 'Medium', 'Low'];
+const S = { alerts: new Map(), events: [], att: new Map(), logs: [], filter: 'all', q: '', tab: 'alerts', open: null };
+const COL = { Critical: '#ef4444', High: '#f97316', Medium: '#eab308', Low: '#3b82f6' };
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+function ist(iso, full) {
+  if (!iso) return '—';
+  const d = new Date(iso), o = { timeZone: 'Asia/Kolkata', hour12: false };
+  return full ? d.toLocaleString('en-IN', o) : d.toLocaleTimeString('en-IN', o);
+}
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  if (!r.ok) { let m = r.status; try { m = (await r.json()).detail || m; } catch (e) {} throw new Error(m); }
+  return r.json();
+}
+function post(path, body, method) {
+  return api(path, { method: method || 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+let toastTimer;
+function toast(msg) {
+  const t = $('#toast'); t.textContent = msg; t.hidden = false;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, 4500);
+}
+const sevBadge = s => el('span', 'sev ' + s, s);
+
+/* ---------- clock ---------- */
+setInterval(() => { $('#clock').textContent = new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }); }, 1000);
+
+/* ---------- KPIs ---------- */
+function renderSummary(s) {
+  $('#k-open').textContent = s.open_alerts;
+  $('#k-pkt').textContent = Number(s.packets_inspected).toLocaleString();
+  $('#k-blk').textContent = s.blocked_intrusions;
+  $('#k-mttd').textContent = s.mttd_seconds + 's';
+}
+
+/* ---------- alerts ---------- */
+function matches(a) {
+  const f = S.filter;
+  if (SEV.includes(f) && a.severity !== f) return false;
+  if ((f === 'Open' || f === 'Resolved') && a.status !== f.toUpperCase()) return false;
+  if (S.q) {
+    const hay = [a.id, a.title, a.rule_id, a.category, a.source_ip, a.destination_ip].join(' ').toLowerCase();
+    if (!hay.includes(S.q)) return false;
+  }
+  return true;
+}
+function renderAlerts() {
+  const box = $('#p-alerts'); box.replaceChildren();
+  const list = [...S.alerts.values()].filter(matches).sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+  if (!list.length) { box.append(el('div', 'empty', 'No alerts match the current filter.')); return; }
+  for (const a of list) {
+    const row = el('div', 'row click' + (a.status === 'RESOLVED' ? ' resolved' : ''));
+    const left = el('div');
+    left.append(el('div', 't', a.title));
+    left.append(el('div', 'm mono', `${a.id} · ${a.rule_id} · ${a.category} · ${a.source_ip || '?'} → ${a.destination_ip || '?'} · ${ist(a.timestamp, true)}`));
+    const right = el('div'); right.style.textAlign = 'right';
+    right.append(sevBadge(a.severity), el('div', 'st ' + a.status, a.status));
+    row.append(left, right);
+    row.onclick = () => openModal(a.id);
+    box.append(row);
+  }
+}
+
+/* ---------- stream / attackers / logs ---------- */
+function renderStream() {
+  const box = $('#stream'); box.replaceChildren();
+  if (!S.events.length) { box.append(el('div', 'empty', 'Listening for events...')); return; }
+  for (const e of S.events) {
+    const row = el('div', 'row');
+    const left = el('div');
+    left.append(el('div', 't', e.message));
+    left.append(el('div', 'm mono', `${ist(e.timestamp)} · ${e.source} · ${e.event_type} · ${e.source_ip || '-'}${e.dest_port != null ? ':' + e.dest_port : ''}`));
+    row.append(left, sevBadge(e.severity));
+    box.append(row);
+  }
+}
+function table(headers) {
+  const t = el('table'), h = el('tr');
+  headers.forEach(x => h.append(el('th', null, x)));
+  t.append(h); return t;
+}
+function renderAtt() {
+  const box = $('#p-att'); box.replaceChildren();
+  const list = [...S.att.values()].sort((a, b) => b.last_seen.localeCompare(a.last_seen));
+  if (!list.length) { box.append(el('div', 'empty', 'No attackers tracked yet.')); return; }
+  const t = table(['IP address', 'Last seen', 'Events', 'Alerts', 'Attack types', 'Ports', 'Status', 'Action']);
+  for (const a of list) {
+    const tr = el('tr');
+    tr.append(el('td', 'm', a.ip_address), el('td', null, ist(a.last_seen, true)), el('td', null, a.total_events), el('td', null, a.total_alerts),
+      el('td', null, a.attack_types.join(', ')), el('td', 'm', a.targeted_ports.slice(0, 12).join(', ')),
+      el('td', null, a.is_blocked ? 'BLOCKED' : 'Active'));
+    const td = el('td'), b = el('button', a.is_blocked ? '' : 'red', a.is_blocked ? 'Unblock' : 'Block');
+    b.onclick = () => toggleBlock(a.ip_address, a.is_blocked, null, b);
+    td.append(b); tr.append(td); t.append(tr);
+  }
+  box.append(t);
+}
+function renderLogs() {
+  const box = $('#p-logs'); box.replaceChildren();
+  if (!S.logs.length) { box.append(el('div', 'empty', 'No audit entries.')); return; }
+  const t = table(['Time (IST)', 'Component', 'Level', 'Action', 'Details']);
+  for (const l of S.logs) {
+    const tr = el('tr');
+    tr.append(el('td', 'm', ist(l.timestamp, true)), el('td', null, l.component), el('td', null, l.level), el('td', 'm', l.action), el('td', null, l.details || ''));
+    t.append(tr);
+  }
+  box.append(t);
+}
+async function loadLogs() { try { S.logs = await api('/api/system-logs?limit=100'); renderLogs(); } catch (e) { console.error(e); } }
+
+/* ---------- block / unblock ---------- */
+async function toggleBlock(ip, blocked, alertId, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const r = await post(blocked ? '/api/response/unblock' : '/api/response/block', blocked ? { ip_address: ip } : { ip_address: ip, alert_id: alertId, reason: 'Analyst action from dashboard' });
+    toast(r.message);
+    S.att = new Map((await api('/api/attackers')).map(a => [a.ip_address, a]));
+    renderAtt(); loadLogs();
+    if (S.open) openModal(S.open);
+  } catch (e) { toast('Action failed: ' + e.message); }
+  if (btn) btn.disabled = false;
+}
+
+/* ---------- incident modal ---------- */
+async function openModal(id) {
+  S.open = id;
+  let d;
+  try { d = await api('/api/alerts/' + encodeURIComponent(id)); } catch (e) { toast('Cannot load alert: ' + e.message); return; }
+  const a = d.alert, att = d.attacker, m = $('#modal'), dlg = el('div', 'dlg');
+  const head = el('div'); head.style.cssText = 'display:flex;justify-content:space-between;gap:10px';
+  const title = el('div'); title.append(el('h2', null, a.title), el('span', 'st ' + a.status, a.status));
+  head.append(title, sevBadge(a.severity)); dlg.append(head);
+
+  const g = el('div', 'grid');
+  const fields = [['Alert ID', a.id], ['Rule', a.rule_id], ['Category', a.category], ['Source IP', a.source_ip || '—'], ['Destination IP', a.destination_ip || '—'],
+    ['Host', a.host || '—'], ['Detected (IST)', ist(a.timestamp, true)], ['Detection latency', a.detection_latency_ms != null ? a.detection_latency_ms + ' ms' : '—'],
+    ['Resolved at', ist(a.resolved_at, true)], ['Response action', a.response_action || '—']];
+  fields.forEach(([k, v]) => { const c = el('div'); c.append(el('b', null, k), el('span', 'mono', v)); g.append(c); });
+  dlg.append(g);
+
+  dlg.append(el('h4', null, 'Attacker history'));
+  dlg.append(el('div', 'mono', att
+    ? `${att.ip_address} · ${att.total_events} events · ${att.total_alerts} alerts · types: ${att.attack_types.join(', ') || '—'} · ports: ${att.targeted_ports.slice(0, 15).join(', ') || '—'} · first seen ${ist(att.first_seen, true)} · ${att.is_blocked ? 'BLOCKED' : 'not blocked'}`
+    : 'No attacker profile for this alert.'));
+
+  dlg.append(el('h4', null, 'Related raw logs (last 15 from this source IP)'));
+  const evs = el('div', 'evs mono');
+  if (!d.related_events.length) evs.append(el('div', null, 'No related events.'));
+  d.related_events.forEach(e => evs.append(el('div', null, `${ist(e.timestamp)} [${e.severity}] ${e.event_type}: ${e.message}`)));
+  dlg.append(evs);
+
+  dlg.append(el('h4', null, 'Analyst notes'));
+  const ta = el('textarea'); ta.maxLength = 2000; ta.value = a.analyst_notes || ''; ta.placeholder = 'Write investigation notes...';
+  dlg.append(ta);
+
+  const acts = el('div', 'acts');
+  const rb = el('button', 'red', a.status === 'RESOLVED' ? 'Save Notes' : 'Mark as Resolved');
+  rb.onclick = async () => {
+    rb.disabled = true;
+    try { await post(`/api/alerts/${encodeURIComponent(a.id)}/resolve`, { analyst_notes: ta.value, resolved_by: 'analyst' }, 'PATCH'); toast('Alert ' + a.id + ' updated.'); loadLogs(); openModal(a.id); }
+    catch (e) { toast('Failed: ' + e.message); rb.disabled = false; }
+  };
+  acts.append(rb);
+  if (a.source_ip) {
+    const blocked = !!(att && att.is_blocked), bb = el('button', blocked ? '' : 'red', blocked ? 'Unblock Attacker IP' : 'Block Attacker IP');
+    bb.onclick = () => toggleBlock(a.source_ip, blocked, a.id, bb);
+    acts.append(bb);
+  }
+  const cb = el('button', null, 'Close'); cb.onclick = closeModal; acts.append(cb);
+  dlg.append(acts);
+  m.replaceChildren(dlg); m.hidden = false;
+}
+function closeModal() { S.open = null; $('#modal').hidden = true; }
+$('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
+
+/* ---------- charts ---------- */
+let lineChart, sevChart;
+function noChart(id) {
+  const box = $(id); box.replaceChildren(el('div', 'nochart', 'Chart.js not found in static/js/. Run setup_kali.sh once while online.'));
+}
+function initCharts() {
+  if (!window.Chart) { noChart('#box-line'); noChart('#box-sev'); return; }
+  Chart.defaults.color = '#9ca3af'; Chart.defaults.borderColor = '#1f2937';
+  lineChart = new Chart($('#c-line'), {
+    type: 'line',
+    data: { labels: [], datasets: [
+      { label: 'Packets', data: [], borderColor: '#60a5fa', backgroundColor: 'rgba(96,165,250,.12)', fill: true, tension: .3, yAxisID: 'y' },
+      { label: 'Events', data: [], borderColor: '#eab308', tension: .3, yAxisID: 'y1' },
+      { label: 'Alerts', data: [], borderColor: '#ef4444', tension: .3, yAxisID: 'y1' }] },
+    options: { responsive: true, maintainAspectRatio: false, animation: false,
+      scales: { y: { position: 'left', beginAtZero: true, title: { display: true, text: 'Packets' } }, y1: { position: 'right', beginAtZero: true, grid: { drawOnChartArea: false }, ticks: { precision: 0 } } } }
+  });
+  sevChart = new Chart($('#c-sev'), {
+    type: 'doughnut',
+    data: { labels: ['Low', 'Medium', 'High', 'Critical'], datasets: [{ data: [0, 0, 0, 0], backgroundColor: ['#3b82f6', '#eab308', '#f97316', '#ef4444'], borderColor: '#111827' }] },
+    options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend: { position: 'bottom' } } }
+  });
+}
+async function loadAnalytics() {
+  if (!lineChart) return;
+  try {
+    const a = await api('/api/analytics');
+    lineChart.data.labels = a.timeline.map(p => p.bucket);
+    lineChart.data.datasets[0].data = a.timeline.map(p => p.packets);
+    lineChart.data.datasets[1].data = a.timeline.map(p => p.events);
+    lineChart.data.datasets[2].data = a.timeline.map(p => p.alerts);
+    lineChart.update();
+    const d = a.severity_distribution;
+    sevChart.data.datasets[0].data = [d.Low, d.Medium, d.High, d.Critical];
+    sevChart.update();
+  } catch (e) { console.error(e); }
+}
+let anTimer;
+function scheduleAnalytics() { clearTimeout(anTimer); anTimer = setTimeout(loadAnalytics, 800); }
+
+/* ---------- hydrate + websocket ---------- */
+async function hydrate() {
+  const [alerts, events, att, logs, sum] = await Promise.all([
+    api('/api/alerts?limit=500'), api('/api/events?limit=100'), api('/api/attackers'), api('/api/system-logs?limit=100'), api('/api/dashboard/summary')]);
+  S.alerts = new Map(alerts.map(a => [a.id, a]));
+  S.events = events; S.att = new Map(att.map(a => [a.ip_address, a])); S.logs = logs;
+  renderSummary(sum); renderAlerts(); renderStream(); renderAtt(); renderLogs(); loadAnalytics();
+}
+function setWs(state, text) { $('#wsdot').className = 'dot ' + state; $('#wstxt').textContent = text; }
+function connect() {
+  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/stream');
+  ws.onopen = () => { setWs('on', 'Live Telemetry Connected'); hydrate().catch(e => console.error(e)); };
+  ws.onmessage = ev => {
+    let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+    const d = m.data;
+    if (m.type === 'event') { S.events.unshift(d); S.events.length = Math.min(S.events.length, 100); renderStream(); }
+    else if (m.type === 'alert') { S.alerts.set(d.id, d); renderAlerts(); scheduleAnalytics(); loadLogs(); toast(`New ${d.severity} alert: ${d.title}`); }
+    else if (m.type === 'alert_update') { S.alerts.set(d.id, d); renderAlerts(); scheduleAnalytics(); if (S.open === d.id) openModal(d.id); }
+    else if (m.type === 'attacker') { S.att.set(d.ip_address, d); renderAtt(); }
+    else if (m.type === 'packets') {
+      $('#k-pkt').textContent = Number(d.total).toLocaleString();
+      $('#pktinfo').textContent = `Packets on ${d.interface}: ${d.rate_pps}/s · TCP ${d.tcp} · UDP ${d.udp} · ICMP ${d.icmp} · ARP ${d.arp} (cumulative)`;
+      scheduleAnalytics();
+    } else if (m.type === 'summary') renderSummary(d);
+  };
+  ws.onclose = () => { setWs('off', 'Disconnected. Reconnecting...'); setTimeout(connect, 3000); };
+  ws.onerror = () => ws.close();
+  setInterval(() => { if (ws.readyState === 1) ws.send('ping'); }, 25000);
+}
+
+/* ---------- controls ---------- */
+$('#filters').addEventListener('click', e => {
+  const b = e.target.closest('button[data-f]'); if (!b) return;
+  S.filter = b.dataset.f;
+  document.querySelectorAll('#filters button').forEach(x => x.classList.toggle('on', x === b));
+  renderAlerts();
+});
+$('#q').addEventListener('input', e => { S.q = e.target.value.trim().toLowerCase(); renderAlerts(); });
+$('#tabs').addEventListener('click', e => {
+  const b = e.target.closest('button[data-t]'); if (!b) return;
+  S.tab = b.dataset.t;
+  document.querySelectorAll('#tabs button').forEach(x => x.classList.toggle('on', x === b));
+  for (const t of ['alerts', 'stream', 'att', 'logs']) $('#p-' + t).hidden = t !== S.tab;
+  if (S.tab === 'logs') loadLogs();
+});
+
+initCharts();
+connect();
+</script>
+</body>
+</html>
